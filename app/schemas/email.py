@@ -2,10 +2,21 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class EmailRiskRequest(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {
+                    "email": "Jane.Doe+signup@gmail.com",
+                    "include_rdap": True,
+                }
+            ]
+        }
+    )
+
     email: str = Field(..., min_length=1, max_length=320, description="Email address to evaluate.")
     include_rdap: bool = Field(
         default=True,
@@ -26,7 +37,10 @@ class EmailRiskData(BaseModel):
     disposable: bool = False
     free_provider: bool = False
     role_account: bool = False
-    has_mx: bool = False
+    has_mx: bool | None = Field(
+        default=None,
+        description="True if valid MX records exist, False if definitively absent/null-MX, None if DNS timed out.",
+    )
     domain_age_days: int | None = None
     domain_registered_at: str | None = None
     risk_score: int = Field(..., ge=0, le=100)

@@ -4,16 +4,28 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class SSRFCheckRequest(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {
+                    "url": "https://example.com/webhook",
+                    "follow_redirects": True,
+                    "max_hops": 3,
+                }
+            ]
+        }
+    )
+
     url: str = Field(..., min_length=1, max_length=2048, description="Target HTTP(S) URL to inspect.")
     follow_redirects: bool = Field(
         default=False,
         description="Follow HTTP redirects while SSRF-validating every hop before requesting.",
     )
-    max_hops: int = Field(default=3, ge=0, le=10, description="Maximum redirect hops to follow.")
+    max_hops: int = Field(default=3, ge=0, le=5, description="Maximum redirect hops to follow (0-5).")
 
     @field_validator("url")
     @classmethod
@@ -40,6 +52,16 @@ class SSRFCheckData(BaseModel):
 
 
 class HeadersAuditRequest(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {
+                    "url": "https://example.com",
+                }
+            ]
+        }
+    )
+
     url: str = Field(..., min_length=1, max_length=2048, description="Public HTTP(S) URL to audit.")
 
     @field_validator("url")

@@ -47,12 +47,19 @@ def build_limits(settings: Settings) -> httpx.Limits:
 
 
 def build_probe_client(settings: Settings, *, insecure: bool = False) -> httpx.AsyncClient:
-    """Client for SSRF-validated, IP-pinned probes. Never follows redirects automatically."""
+    """Client for SSRF-validated, IP-pinned probes. Never follows redirects automatically.
+
+    Keepalive is disabled (``max_keepalive_connections=0``) so httpcore never reuses an
+    IP-keyed TLS connection across distinct SNI hostnames sharing a CDN IP (avoids HTTP 421).
+    """
     return httpx.AsyncClient(
         trust_env=False,
         follow_redirects=False,
         timeout=build_timeout(settings),
-        limits=build_limits(settings),
+        limits=httpx.Limits(
+            max_connections=settings.http_max_connections,
+            max_keepalive_connections=0,
+        ),
         verify=get_insecure_ssl_context() if insecure else get_verified_ssl_context(),
         headers={"User-Agent": settings.user_agent},
     )

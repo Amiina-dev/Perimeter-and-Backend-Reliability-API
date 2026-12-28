@@ -2,10 +2,15 @@ services:
   - type: web
     name: perimeter-reliability-api
     runtime: docker
+    region: oregon
     plan: starter
+    numInstances: 1
+    maxShutdownDelaySeconds: 30
     healthCheckPath: /health
     autoDeploy: true
     envVars:
+      - key: PYTHONUNBUFFERED
+        value: "1"
       - key: APP_ENV
         value: production
       - key: LOG_LEVEL
@@ -28,3 +33,28 @@ services:
         value: "1800"
       - key: CACHE_TTL_RDAP_SECONDS
         value: "86400"
+
+  - type: web
+    name: perimeter-reliability-api-staging
+    runtime: docker
+    region: oregon
+    plan: free
+    numInstances: 1
+    maxShutdownDelaySeconds: 30
+    healthCheckPath: /health
+    autoDeploy: false
+    envVars:
+      - key: PYTHONUNBUFFERED
+        value: "1"
+      - key: APP_ENV
+        value: staging
+      - key: LOG_LEVEL
+        value: INFO
+      - key: ENABLE_DOCS
+        value: "true"
+      - key: ALLOW_DEV_BYPASS
+        value: "false"
+      - key: RAPIDAPI_PROXY_SECRET
+        sync: false
+      - key: REDIS_URL
+        sync: false

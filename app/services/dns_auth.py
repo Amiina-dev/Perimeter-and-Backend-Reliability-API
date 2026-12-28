@@ -1,14 +1,23 @@
-"""Domain authentication posture service: SPF (with RFC 7208 10-lookup counter), DMARC, DKIM, MX, and RDAP."""
+"""Domain authentication posture service: SPF (RFC 7208), DMARC (RFC 7489), DKIM, MX, and RDAP.
+
+Key correctness & reliability properties:
+- Runs SPF, DMARC, DKIM selectors, MX, and RDAP concurrently under an overall deadline (R9, C4).
+- Three-state DNS lookups surface transient errors via ``degraded=True`` + warnings instead of
+  caching false "missing record" results (C6).
+- SPF stops walking after ``all``, tracks void lookups (>2 permerror), handles macro targets
+  without literal DNS lookup, sorts multiple SPF records deterministically, and propagates
+  ``redirect=`` target policies (R10).
+- DMARC validates ``p`` in ``{none, quarantine, reject}``, flags multiple DMARC records, and
+  falls back to ``_dmarc.<registrable_domain>`` with ``inherited_from`` (R2, R3).
+"""
 
 from __future__ import annotations
 
+import asyncio
 import re
 from typing import Awaitable, Callable
-from urllib.parse import urlsplit
 
-import dns.asyncresolver
-import dns.exception
-import idna
+import httpx
 
 from app.cache.redis_client import RedisCacheClient
 from app.schemas.domain import (
@@ -18,19 +27,27 @@ from app.schemas.domain import (
     RDAPSummary,
     SPFPosture,
 )
-from app.services.email_risk import default_mx_resolver
+from app.services.dns_client import (
+    DNSClient,
+    DNSClientProtocol,
+    DNSResult,
+    build_default_resolver,
+    dns_found,
+    dns_nx,
+)
+from app.services.domain_utils import normalize_domain, registrable_domain
 from app.services.rdap import RDAPInfo, fetch_rdap_info
+from app.services.result import ServiceResult
 
-TXTResolverFn = Callable[[str], Awaitable[list[str]]]
-MXResolverFn = Callable[[str], Awaitable[list[str]]]
-RDAPFetcherFn = Callable[[str], Awaitable[tuple[RDAPInfo | None, list[str]]]]
+TXTResolverFn = Callable[[str], Awaitable[list[str] | DNSResult]]
+MXResolverFn = Callable[[str], Awaitable[list[str] | DNSResult]]
+RDAPFetcherFn = Callable[[str], Awaitable[ServiceResult[RDAPInfo | None] | tuple[RDAPInfo | None, list[str]]]]
 
-DOMAIN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 SPF_PREFIX_RE = re.compile(r"^v=spf1(?:\s|$)", re.IGNORECASE)
 DMARC_PREFIX_RE = re.compile(r"^v=DMARC1(?:\s*;|\s|$)", re.IGNORECASE)
+SPF_MACRO_RE = re.compile(r"%\{[^}]+\}|%%|%_|-")
 
-MAX_SPF_RECURSION_DEPTH = 10
-MAX_SPF_TOTAL_LOOKUPS_CAP = 25
+VALID_DMARC_POLICIES = frozenset({"none", "quarantine", "reject"})
 
 ALL_POLICY_MAP = {
     "-all": "fail",
@@ -41,93 +58,76 @@ ALL_POLICY_MAP = {
 }
 
 
-def normalize_domain(raw_input: str) -> str:
-    """Normalize a domain or URL: strip scheme/path/port, lowercase, and punycode-encode."""
-    value = raw_input.strip()
-    if not value:
-        raise ValueError("Domain must not be empty.")
-
-    if "://" in value:
-        parsed = urlsplit(value)
-        host = parsed.hostname or ""
-    else:
-        # Strip path, query, fragment, and optional port
-        host = value.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
-        if "@" in host:
-            host = host.rsplit("@", 1)[-1]
-        if ":" in host:
-            host = host.split(":", 1)[0]
-
-    host = host.strip().lower().rstrip(".")
-    if not host or ".." in host or host.startswith("."):
-        raise ValueError(f"Invalid domain '{raw_input}'.")
-
-    try:
-        ascii_domain = idna.encode(host).decode("ascii")
-    except idna.IDNAError as exc:
-        raise ValueError(f"Invalid internationalized domain '{raw_input}'.") from exc
-
-    if len(ascii_domain) > 253:
-        raise ValueError("Domain exceeds maximum length of 253 characters.")
-
-    labels = ascii_domain.split(".")
-    if len(labels) < 2:
-        raise ValueError(f"Domain '{raw_input}' must include a top-level domain.")
-
-    for label in labels:
-        if not DOMAIN_LABEL_RE.match(label):
-            raise ValueError(f"Invalid domain label '{label}' in '{raw_input}'.")
-
-    tld = labels[-1]
-    if len(tld) < 2 or (not tld.isalpha() and not tld.startswith("xn--")):
-        raise ValueError(f"Invalid top-level domain '{tld}' in '{raw_input}'.")
-
-    return ascii_domain
+def _extract_spf_records(txt_records: list[str] | tuple[str, ...]) -> list[str]:
+    return sorted(rec.strip() for rec in txt_records if SPF_PREFIX_RE.match(rec.strip()))
 
 
-async def default_txt_resolver(name: str, timeout_seconds: float = 3.0) -> list[str]:
-    """Query TXT records and concatenate multi-string chunks per RFC 7208."""
-    resolver = dns.asyncresolver.Resolver()
-    resolver.timeout = timeout_seconds
-    resolver.lifetime = timeout_seconds
-    try:
-        answers = await resolver.resolve(name, "TXT", lifetime=timeout_seconds)
-        records: list[str] = []
-        for rdata in answers:
-            if hasattr(rdata, "strings"):
-                joined = "".join(
-                    part.decode("utf-8", errors="replace") if isinstance(part, bytes) else str(part)
-                    for part in rdata.strings
-                )
-                records.append(joined)
-            else:
-                records.append(rdata.to_text().strip('"'))
-        return records
-    except (
-        dns.resolver.NoAnswer,
-        dns.resolver.NXDOMAIN,
-        dns.resolver.NoNameservers,
-        dns.exception.Timeout,
-        dns.exception.DNSException,
-    ):
-        return []
+async def _resolve_txt(
+    name: str,
+    *,
+    dns_client: DNSClientProtocol | None,
+    txt_resolver: TXTResolverFn | None,
+    dns_timeout_seconds: float,
+) -> DNSResult:
+    if txt_resolver is not None:
+        raw = await txt_resolver(name)
+        if isinstance(raw, DNSResult):
+            return raw
+        return dns_found(raw) if raw else dns_nx()
+    if dns_client is not None:
+        return await dns_client.txt(name)
+    client = DNSClient(
+        resolver=build_default_resolver(dns_timeout_seconds),
+        timeout_seconds=dns_timeout_seconds,
+    )
+    return await client.txt(name)
 
 
-def _extract_spf_records(txt_records: list[str]) -> list[str]:
-    return [rec.strip() for rec in txt_records if SPF_PREFIX_RE.match(rec.strip())]
+async def _resolve_mx(
+    name: str,
+    *,
+    dns_client: DNSClientProtocol | None,
+    mx_resolver: MXResolverFn | None,
+    dns_timeout_seconds: float,
+) -> DNSResult:
+    if mx_resolver is not None:
+        raw = await mx_resolver(name)
+        if isinstance(raw, DNSResult):
+            return raw
+        return dns_found(raw) if raw else dns_nx()
+    if dns_client is not None:
+        return await dns_client.mx(name)
+    client = DNSClient(
+        resolver=build_default_resolver(dns_timeout_seconds),
+        timeout_seconds=dns_timeout_seconds,
+    )
+    return await client.mx(name)
+
+
+def _has_spf_macro(target: str) -> bool:
+    return "%{" in target or "%%" in target or "%_" in target or "%-" in target
 
 
 async def evaluate_spf(
     domain: str,
     *,
-    txt_resolver: TXTResolverFn,
-) -> SPFPosture:
-    """Recursively evaluate SPF record and count RFC 7208 DNS-querying mechanisms with cycle protection."""
-    root_txts = await txt_resolver(domain)
-    root_spfs = _extract_spf_records(root_txts)
+    txt_fn: Callable[[str], Awaitable[DNSResult]],
+    max_recursion_depth: int = 10,
+    max_dns_lookups: int = 20,
+    max_void_lookups: int = 2,
+) -> tuple[SPFPosture, list[str], bool]:
+    """Recursively evaluate SPF record and count RFC 7208 DNS-querying & void lookups."""
+    warnings: list[str] = []
+    degraded = False
 
+    root_res = await txt_fn(domain)
+    if root_res.is_error:
+        warnings.append(f"SPF TXT lookup failed transiently ({root_res.error}).")
+        return SPFPosture(present=False), warnings, True
+
+    root_spfs = _extract_spf_records(root_res.records)
     if not root_spfs:
-        return SPFPosture(present=False)
+        return SPFPosture(present=False), warnings, False
 
     permerror_reasons: list[str] = []
     if len(root_spfs) > 1:
@@ -137,29 +137,31 @@ async def evaluate_spf(
     root_tokens = root_record.split()[1:]
     mechanisms = list(root_tokens)
 
-    all_tag: str | None = None
-    for tok in root_tokens:
-        lower = tok.lower()
-        if lower in ALL_POLICY_MAP:
-            all_tag = lower
-            break
-
+    effective_all_tag: str | None = None
     lookup_count = 0
+    void_lookup_count = 0
     cap_reached = False
 
-    async def _walk(current_domain: str, record: str, stack: set[str], depth: int) -> None:
-        nonlocal lookup_count, cap_reached
+    async def _walk(
+        current_domain: str,
+        record: str,
+        stack: set[str],
+        depth: int,
+        *,
+        is_redirect_chain: bool,
+    ) -> None:
+        nonlocal lookup_count, void_lookup_count, cap_reached, effective_all_tag, degraded
 
-        if depth > MAX_SPF_RECURSION_DEPTH:
+        if depth > max_recursion_depth:
             permerror_reasons.append("spf_max_recursion_depth_exceeded")
             return
 
         tokens = record.split()[1:]
-        has_all_at_level = any(t.lower() in ALL_POLICY_MAP for t in tokens)
+        has_all_at_level = False
         redirect_target: str | None = None
 
         for raw_token in tokens:
-            if lookup_count >= MAX_SPF_TOTAL_LOOKUPS_CAP:
+            if lookup_count >= max_dns_lookups:
                 cap_reached = True
                 return
 
@@ -176,11 +178,14 @@ async def evaluate_spf(
                     redirect_target = mod_val.rstrip(".")
                 continue
 
-            # Strip optional qualifier (+, -, ~, ?)
-            if lower[0] in {"+", "-", "~", "?"}:
-                mech = lower[1:]
-            else:
-                mech = lower
+            # RFC 7208 §5.1: 'all' always matches; mechanisms after 'all' are ignored
+            if lower in ALL_POLICY_MAP:
+                has_all_at_level = True
+                if is_redirect_chain and effective_all_tag is None:
+                    effective_all_tag = lower
+                break
+
+            mech = lower[1:] if lower[0] in {"+", "-", "~", "?"} else lower
 
             if mech.startswith("include:"):
                 target = mech[len("include:"):].strip().rstrip(".")
@@ -188,20 +193,28 @@ async def evaluate_spf(
                 if not target:
                     permerror_reasons.append("spf_empty_include")
                     continue
+                if _has_spf_macro(target):
+                    warnings.append(f"spf_macro_not_evaluated:{target}")
+                    continue
                 if target in stack:
                     permerror_reasons.append(f"spf_include_cycle:{target}")
                     continue
-                if lookup_count >= MAX_SPF_TOTAL_LOOKUPS_CAP:
+                if lookup_count >= max_dns_lookups:
                     cap_reached = True
                     return
-                sub_txts = await txt_resolver(target)
-                sub_spfs = _extract_spf_records(sub_txts)
+                sub_res = await txt_fn(target)
+                if sub_res.is_error:
+                    degraded = True
+                    warnings.append(f"SPF include lookup timed out for '{target}' ({sub_res.error}).")
+                    continue
+                sub_spfs = _extract_spf_records(sub_res.records)
                 if not sub_spfs:
+                    void_lookup_count += 1
                     permerror_reasons.append(f"spf_include_missing:{target}")
                     continue
                 if len(sub_spfs) > 1:
                     permerror_reasons.append(f"spf_include_multiple_records:{target}")
-                await _walk(target, sub_spfs[0], stack | {target}, depth + 1)
+                await _walk(target, sub_spfs[0], stack | {target}, depth + 1, is_redirect_chain=False)
 
             elif mech == "a" or mech.startswith(("a:", "a/")):
                 lookup_count += 1
@@ -211,28 +224,42 @@ async def evaluate_spf(
                 lookup_count += 1
             elif mech.startswith("exists:"):
                 lookup_count += 1
-            elif mech.startswith(("ip4:", "ip6:")) or mech == "all":
+            elif mech.startswith(("ip4:", "ip6:")):
                 continue
 
-        # RFC 7208: redirect= applies when no 'all' mechanism is present at this level
+        # RFC 7208 §6.1: redirect= applies only if no 'all' mechanism was present at this level
         if redirect_target and not has_all_at_level and not cap_reached:
             lookup_count += 1
+            if _has_spf_macro(redirect_target):
+                warnings.append(f"spf_macro_not_evaluated:{redirect_target}")
+                return
             if redirect_target in stack:
                 permerror_reasons.append(f"spf_redirect_cycle:{redirect_target}")
                 return
-            if lookup_count >= MAX_SPF_TOTAL_LOOKUPS_CAP:
+            if lookup_count >= max_dns_lookups:
                 cap_reached = True
                 return
-            sub_txts = await txt_resolver(redirect_target)
-            sub_spfs = _extract_spf_records(sub_txts)
+            sub_res = await txt_fn(redirect_target)
+            if sub_res.is_error:
+                degraded = True
+                warnings.append(f"SPF redirect lookup timed out for '{redirect_target}' ({sub_res.error}).")
+                return
+            sub_spfs = _extract_spf_records(sub_res.records)
             if not sub_spfs:
+                void_lookup_count += 1
                 permerror_reasons.append(f"spf_redirect_missing:{redirect_target}")
                 return
             if len(sub_spfs) > 1:
                 permerror_reasons.append(f"spf_redirect_multiple_records:{redirect_target}")
-            await _walk(redirect_target, sub_spfs[0], stack | {redirect_target}, depth + 1)
+            await _walk(
+                redirect_target,
+                sub_spfs[0],
+                stack | {redirect_target},
+                depth + 1,
+                is_redirect_chain=is_redirect_chain,
+            )
 
-    await _walk(domain, root_record, {domain}, 0)
+    await _walk(domain, root_record, {domain}, 0, is_redirect_chain=True)
 
     if cap_reached:
         permerror_reasons.append("spf_lookup_evaluation_cap_reached")
@@ -241,27 +268,43 @@ async def evaluate_spf(
     if exceeds_limit:
         permerror_reasons.append("spf_dns_lookup_limit_exceeded")
 
-    deduped_permerrors = list(dict.fromkeys(permerror_reasons))
-    policy = ALL_POLICY_MAP.get(all_tag, "none") if all_tag else ("redirect" if any(t.lower().startswith("redirect=") for t in root_tokens) else "none")
+    if void_lookup_count > max_void_lookups:
+        permerror_reasons.append("spf_void_lookup_limit_exceeded")
 
-    return SPFPosture(
-        present=True,
-        record=root_record,
-        policy=policy,
-        all_tag=all_tag,
-        dns_lookup_count=lookup_count,
-        exceeds_limit=exceeds_limit,
-        permerror_risk=len(deduped_permerrors) > 0,
-        permerror_reasons=deduped_permerrors,
-        mechanisms=mechanisms,
+    deduped_permerrors = list(dict.fromkeys(permerror_reasons))
+    policy = ALL_POLICY_MAP.get(effective_all_tag, "none") if effective_all_tag else "none"
+
+    return (
+        SPFPosture(
+            present=True,
+            record=root_record,
+            policy=policy,
+            all_tag=effective_all_tag,
+            dns_lookup_count=lookup_count,
+            void_lookup_count=void_lookup_count,
+            exceeds_limit=exceeds_limit,
+            permerror_risk=len(deduped_permerrors) > 0,
+            permerror_reasons=deduped_permerrors,
+            mechanisms=mechanisms,
+        ),
+        warnings,
+        degraded,
     )
 
 
-def parse_dmarc_record(txt_records: list[str]) -> DMARCPosture:
-    """Parse _dmarc TXT records into structured DMARC posture."""
-    dmarc_records = [rec.strip() for rec in txt_records if DMARC_PREFIX_RE.match(rec.strip())]
+def parse_dmarc_record(
+    txt_records: list[str] | tuple[str, ...],
+    *,
+    inherited_from: str | None = None,
+) -> DMARCPosture:
+    """Parse _dmarc TXT records into structured DMARC posture with RFC 7489 validation (R2, R3)."""
+    dmarc_records = sorted(rec.strip() for rec in txt_records if DMARC_PREFIX_RE.match(rec.strip()))
     if not dmarc_records:
-        return DMARCPosture(present=False)
+        return DMARCPosture(present=False, valid=False, inherited_from=inherited_from)
+
+    errors: list[str] = []
+    if len(dmarc_records) > 1:
+        errors.append("multiple_dmarc_records")
 
     record = dmarc_records[0]
     tags: dict[str, str] = {}
@@ -272,21 +315,38 @@ def parse_dmarc_record(txt_records: list[str]) -> DMARCPosture:
         key, _, val = part.partition("=")
         tags[key.strip().lower()] = val.strip()
 
+    p_raw = tags.get("p", "").lower() or None
+    sp_raw = tags.get("sp", "").lower() or None
+
+    if p_raw not in VALID_DMARC_POLICIES:
+        errors.append("missing_or_invalid_dmarc_policy")
+
+    if sp_raw is not None and sp_raw not in VALID_DMARC_POLICIES:
+        errors.append("invalid_dmarc_subdomain_policy")
+
     pct: int | None = None
     if "pct" in tags:
         try:
-            pct = int(tags["pct"])
+            pct_val = int(tags["pct"])
+            if 0 <= pct_val <= 100:
+                pct = pct_val
+            else:
+                errors.append("invalid_dmarc_pct")
         except ValueError:
-            pct = None
+            errors.append("invalid_dmarc_pct")
 
     rua = [u.strip() for u in tags.get("rua", "").split(",") if u.strip()]
     ruf = [u.strip() for u in tags.get("ruf", "").split(",") if u.strip()]
 
+    valid = len(errors) == 0
     return DMARCPosture(
         present=True,
+        valid=valid,
+        errors=errors,
+        inherited_from=inherited_from,
         record=record,
-        p=tags.get("p", "").lower() or None,
-        sp=tags.get("sp", "").lower() or None,
+        p=p_raw,
+        sp=sp_raw,
         pct=pct,
         adkim=tags.get("adkim", "").lower() or None,
         aspf=tags.get("aspf", "").lower() or None,
@@ -297,15 +357,22 @@ def parse_dmarc_record(txt_records: list[str]) -> DMARCPosture:
     )
 
 
-def _is_valid_dkim_txt(txt_records: list[str]) -> bool:
+def _is_valid_dkim_txt(txt_records: list[str] | tuple[str, ...]) -> bool:
     for rec in txt_records:
         lower = rec.lower()
         if "v=dkim1" in lower or "p=" in lower:
-            # RFC 6376: empty p= indicates a revoked key
             match = re.search(r"(?:^|[;\s])p\s*=\s*([^;\s]*)", rec, re.IGNORECASE)
             if match is None or match.group(1).strip():
                 return True
     return False
+
+
+def _effective_dmarc_policy(dmarc: DMARCPosture) -> str | None:
+    if not dmarc.present or not dmarc.valid:
+        return None
+    if dmarc.inherited_from is not None and dmarc.sp in VALID_DMARC_POLICIES:
+        return dmarc.sp
+    return dmarc.p if dmarc.p in VALID_DMARC_POLICIES else None
 
 
 def _compute_spoofing_risk_and_recommendations(
@@ -334,16 +401,22 @@ def _compute_spoofing_risk_and_recommendations(
         if any(m.lower().lstrip("+-~?").startswith("ptr") for m in spf.mechanisms):
             recommendations.append("Remove deprecated 'ptr' mechanism from SPF record per RFC 7208.")
 
+    effective_p = _effective_dmarc_policy(dmarc)
+
     if not dmarc.present:
         recommendations.append(
             "Publish a DMARC record at _dmarc.<domain> starting with p=quarantine or p=reject and aggregate reporting (rua=)."
         )
+    elif not dmarc.valid:
+        recommendations.append(
+            f"Fix invalid DMARC record ({', '.join(dmarc.errors)}) so receivers enforce a valid p= policy."
+        )
     else:
-        if dmarc.p == "none":
+        if effective_p == "none":
             recommendations.append(
                 "Upgrade DMARC policy from p=none (monitoring only) to p=quarantine or p=reject."
             )
-        elif dmarc.p == "quarantine":
+        elif effective_p == "quarantine":
             recommendations.append("Consider upgrading DMARC policy from p=quarantine to p=reject once reports are clean.")
         if dmarc.pct is not None and dmarc.pct < 100:
             recommendations.append(f"Increase DMARC pct from {dmarc.pct} to 100 for full enforcement.")
@@ -360,18 +433,20 @@ def _compute_spoofing_risk_and_recommendations(
             f"Domain was registered {rdap.domain_age_days} days ago; newly registered domains carry elevated impersonation/phishing risk."
         )
 
-    # Determine overall spoofing risk deterministically
-    if (not spf.present and not dmarc.present) or (spf.policy == "pass" and dmarc.p not in {"reject", "quarantine"}):
+    if (not spf.present and not dmarc.present) or (
+        spf.policy == "pass" and effective_p not in {"reject", "quarantine"}
+    ):
         risk = "critical"
     elif (
         not dmarc.present
-        or dmarc.p == "none"
-        or (spf.permerror_risk and dmarc.p != "reject")
+        or not dmarc.valid
+        or effective_p == "none"
+        or (spf.permerror_risk and effective_p != "reject")
         or not spf.present
     ):
         risk = "high"
     elif (
-        dmarc.p == "quarantine"
+        effective_p == "quarantine"
         or (dmarc.pct is not None and dmarc.pct < 100)
         or spf.policy in {"neutral", "none"}
         or not dkim_found
@@ -390,60 +465,166 @@ async def evaluate_domain_auth_posture(
     include_rdap: bool = True,
     cache: RedisCacheClient | None = None,
     cache_ttl_rdap_seconds: int = 86400,
-    dns_timeout_seconds: float = 3.0,
-    rdap_timeout_seconds: float = 4.0,
-    user_agent: str = "PerimeterReliabilityAPI/1.0",
+    rdap_not_found_cache_seconds: int = 3600,
+    rdap_rate_limit_cache_seconds: int = 60,
+    dns_timeout_seconds: float = 2.5,
+    rdap_deadline_seconds: float = 5.0,
+    rdap_max_response_bytes: int = 262_144,
+    rdap_base_url: str = "https://rdap.org/domain",
+    deadline_seconds: float = 10.0,
+    spf_max_recursion_depth: int = 10,
+    spf_max_dns_lookups: int = 20,
+    spf_max_void_lookups: int = 2,
+    dkim_max_selectors: int = 10,
+    user_agent: str = "PerimeterReliabilityAPI/1.1",
+    dns_client: DNSClientProtocol | None = None,
     txt_resolver: TXTResolverFn | None = None,
     mx_resolver: MXResolverFn | None = None,
     rdap_fetcher: RDAPFetcherFn | None = None,
-) -> tuple[DomainAuthPostureData, list[str]]:
-    """Evaluate SPF, DMARC, DKIM, MX, and optional RDAP posture for a domain."""
+    rdap_http_client: httpx.AsyncClient | None = None,
+) -> ServiceResult[DomainAuthPostureData]:
+    """Evaluate SPF, DMARC (with org-domain fallback), DKIM, MX, and RDAP concurrently."""
     warnings: list[str] = []
+    degraded = False
     domain = normalize_domain(domain_input)
-    active_selectors = selectors if selectors is not None else list(DEFAULT_DKIM_SELECTORS)
+    active_selectors = (selectors if selectors is not None else list(DEFAULT_DKIM_SELECTORS))[:dkim_max_selectors]
 
-    txt_fn = txt_resolver or (lambda name: default_txt_resolver(name, timeout_seconds=dns_timeout_seconds))
-    mx_fn = mx_resolver or (lambda name: default_mx_resolver(name, timeout_seconds=dns_timeout_seconds))
+    async def txt_fn(name: str) -> DNSResult:
+        return await _resolve_txt(
+            name,
+            dns_client=dns_client,
+            txt_resolver=txt_resolver,
+            dns_timeout_seconds=dns_timeout_seconds,
+        )
 
-    spf = await evaluate_spf(domain, txt_resolver=txt_fn)
-    dmarc_txts = await txt_fn(f"_dmarc.{domain}")
-    dmarc = parse_dmarc_record(dmarc_txts)
+    async def _eval_dmarc() -> tuple[DMARCPosture, list[str], bool]:
+        w: list[str] = []
+        d_res = await txt_fn(f"_dmarc.{domain}")
+        if d_res.is_error:
+            w.append(f"DMARC TXT lookup failed transiently ({d_res.error}).")
+            return DMARCPosture(present=False, valid=False), w, True
 
-    dkim_found: list[str] = []
-    for selector in active_selectors:
-        dkim_txts = await txt_fn(f"{selector}._domainkey.{domain}")
-        if _is_valid_dkim_txt(dkim_txts):
-            dkim_found.append(selector)
+        posture = parse_dmarc_record(d_res.records)
+        if posture.present:
+            return posture, w, False
 
-    mx_records = await mx_fn(domain)
-    mx_count = len(mx_records)
+        # RFC 7489 §6.6.3: fallback to organizational (registrable) domain
+        org_domain = registrable_domain(domain)
+        if org_domain != domain:
+            parent_res = await txt_fn(f"_dmarc.{org_domain}")
+            if parent_res.is_error:
+                w.append(f"Parent DMARC TXT lookup failed transiently ({parent_res.error}).")
+                return DMARCPosture(present=False, valid=False), w, True
+            parent_posture = parse_dmarc_record(parent_res.records, inherited_from=org_domain)
+            if parent_posture.present:
+                return parent_posture, w, False
+        return posture, w, False
 
-    rdap_summary: RDAPSummary | None = None
-    if include_rdap:
+    async def _eval_dkim_selector(selector: str) -> tuple[str | None, str | None, bool]:
+        res = await txt_fn(f"{selector}._domainkey.{domain}")
+        if res.is_error:
+            return None, f"DKIM lookup for selector '{selector}' failed transiently ({res.error}).", True
+        if _is_valid_dkim_txt(res.records):
+            return selector, None, False
+        return None, None, False
+
+    async def _eval_mx() -> tuple[int | None, str | None, bool]:
+        res = await _resolve_mx(
+            domain,
+            dns_client=dns_client,
+            mx_resolver=mx_resolver,
+            dns_timeout_seconds=dns_timeout_seconds,
+        )
+        if res.is_error:
+            return None, f"MX lookup failed transiently ({res.error}).", True
+        if res.null_mx:
+            return 0, None, False
+        return len(res.records), None, False
+
+    async def _eval_rdap() -> ServiceResult[RDAPInfo | None]:
+        if not include_rdap:
+            return ServiceResult(data=None)
         if rdap_fetcher is not None:
-            rdap_info, rdap_warnings = await rdap_fetcher(domain)
-        else:
-            rdap_info, rdap_warnings = await fetch_rdap_info(
+            fetched = await rdap_fetcher(domain)
+            if isinstance(fetched, ServiceResult):
+                return fetched
+            info, w = fetched
+            return ServiceResult(data=info, warnings=w, degraded=False)
+        return await fetch_rdap_info(
+            domain,
+            cache=cache,
+            cache_ttl_seconds=cache_ttl_rdap_seconds,
+            not_found_cache_seconds=rdap_not_found_cache_seconds,
+            rate_limit_cache_seconds=rdap_rate_limit_cache_seconds,
+            deadline_seconds=rdap_deadline_seconds,
+            max_response_bytes=rdap_max_response_bytes,
+            base_url=rdap_base_url,
+            user_agent=user_agent,
+            http_client=rdap_http_client,
+        )
+
+    spf = SPFPosture(present=False)
+    dmarc = DMARCPosture(present=False, valid=False)
+    dkim_found: list[str] = []
+    mx_count: int | None = None
+    rdap_summary: RDAPSummary | None = None
+
+    try:
+        async with asyncio.timeout(deadline_seconds):
+            spf_task = evaluate_spf(
                 domain,
-                cache=cache,
-                cache_ttl_seconds=cache_ttl_rdap_seconds,
-                timeout_seconds=rdap_timeout_seconds,
-                user_agent=user_agent,
+                txt_fn=txt_fn,
+                max_recursion_depth=spf_max_recursion_depth,
+                max_dns_lookups=spf_max_dns_lookups,
+                max_void_lookups=spf_max_void_lookups,
             )
-        warnings.extend(rdap_warnings)
-        if rdap_info is not None:
-            rdap_summary = RDAPSummary(
-                domain_age_days=rdap_info.domain_age_days,
-                registered_at=rdap_info.registered_at,
-                registrar=rdap_info.registrar,
-            )
+            dmarc_task = _eval_dmarc()
+            dkim_tasks = [_eval_dkim_selector(sel) for sel in active_selectors]
+            mx_task = _eval_mx()
+            rdap_task = _eval_rdap()
+
+            (
+                (spf, spf_warnings, spf_degraded),
+                (dmarc, dmarc_warnings, dmarc_degraded),
+                mx_result,
+                rdap_res,
+                *dkim_results,
+            ) = await asyncio.gather(spf_task, dmarc_task, mx_task, rdap_task, *dkim_tasks)
+
+            warnings.extend(spf_warnings)
+            warnings.extend(dmarc_warnings)
+            degraded = degraded or spf_degraded or dmarc_degraded
+
+            mx_count, mx_warn, mx_degraded = mx_result
+            if mx_warn:
+                warnings.append(mx_warn)
+            degraded = degraded or mx_degraded
+
+            warnings.extend(rdap_res.warnings)
+            degraded = degraded or rdap_res.degraded
+            if rdap_res.data is not None:
+                rdap_summary = RDAPSummary(
+                    domain_age_days=rdap_res.data.domain_age_days,
+                    registered_at=rdap_res.data.registered_at,
+                    registrar=rdap_res.data.registrar,
+                )
+
+            for found_sel, dkim_warn, dkim_degraded in dkim_results:
+                if found_sel is not None:
+                    dkim_found.append(found_sel)
+                if dkim_warn:
+                    warnings.append(dkim_warn)
+                degraded = degraded or dkim_degraded
+    except TimeoutError:
+        degraded = True
+        warnings.append(f"Domain auth posture evaluation exceeded wall-clock deadline of {deadline_seconds}s.")
 
     spoofing_risk, recommendations = _compute_spoofing_risk_and_recommendations(
         spf, dmarc, dkim_found, rdap_summary
     )
 
-    return (
-        DomainAuthPostureData(
+    return ServiceResult(
+        data=DomainAuthPostureData(
             domain=domain,
             spf=spf,
             dmarc=dmarc,
@@ -453,5 +634,6 @@ async def evaluate_domain_auth_posture(
             spoofing_risk=spoofing_risk,  # type: ignore[arg-type]
             recommendations=recommendations,
         ),
-        warnings,
+        warnings=warnings,
+        degraded=degraded,
     )

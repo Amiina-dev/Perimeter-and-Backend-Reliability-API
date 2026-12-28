@@ -1,4 +1,15 @@
-"""Deterministic email risk scoring: syntax, alias normalization, typo detection, disposable/role checks, MX & RDAP."""
+"""Deterministic email risk scoring: syntax (incl. SMTPUTF8), alias canonicalization, typo checks, MX & RDAP.
+
+Key correctness properties:
+- Three-state DNS MX lookup: timeouts/errors return ``has_mx=None`` + ``degraded=True`` + warning
+  without penalizing +35 or poisoning the cache (C6).
+- Restricts ``+tag`` stripping in ``normalized_email`` to ``SUBADDRESS_PLUS_DOMAINS`` while still
+  reporting ``has_alias_tag`` for all domains (R5).
+- Accepts RFC 6531 SMTPUTF8 non-ASCII local parts with ``smtputf8_required`` signal & moderate risk
+  instead of scoring them invalid/100 (R14).
+- Tightened typo detector: SLD-length threshold, curated allowlist of real nearby domains, and
+  MX/RDAP awareness so valid corporate domains are never penalized (R4).
+"""
 
 from __future__ import annotations
 
@@ -8,23 +19,54 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Awaitable, Callable
 
-import dns.asyncresolver
-import dns.exception
-import idna
+import httpx
 
 from app.cache.redis_client import RedisCacheClient
 from app.schemas.email import EmailRiskData
+from app.services.dns_client import (
+    DNSClient,
+    DNSClientProtocol,
+    DNSResult,
+    build_default_resolver,
+    dns_found,
+    dns_nx,
+)
+from app.services.domain_utils import DOMAIN_LABEL_RE, to_ascii_host
 from app.services.rdap import RDAPInfo, fetch_rdap_info
+from app.services.result import ServiceResult
 
-MXResolverFn = Callable[[str], Awaitable[list[str]]]
-RDAPFetcherFn = Callable[[str], Awaitable[tuple[RDAPInfo | None, list[str]]]]
+MXResolverFn = Callable[[str], Awaitable[list[str] | DNSResult]]
+RDAPFetcherFn = Callable[[str], Awaitable[ServiceResult[RDAPInfo | None] | tuple[RDAPInfo | None, list[str]]]]
 
-LOCAL_PART_RE = re.compile(
+LOCAL_PART_ASCII_RE = re.compile(
     r"^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*$"
 )
-DOMAIN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_DISALLOWED_LOCAL_CHARS = frozenset(' "(),:;<>@[\\]')
 
 GMAIL_FAMILY_DOMAINS = frozenset({"gmail.com", "googlemail.com"})
+
+# Providers known to support '+' subaddressing (R5)
+SUBADDRESS_PLUS_DOMAINS = frozenset(
+    {
+        "gmail.com",
+        "googlemail.com",
+        "outlook.com",
+        "hotmail.com",
+        "hotmail.co.uk",
+        "live.com",
+        "msn.com",
+        "icloud.com",
+        "me.com",
+        "mac.com",
+        "proton.me",
+        "protonmail.com",
+        "pm.me",
+        "fastmail.com",
+        "hey.com",
+        "zoho.com",
+        "zohomail.com",
+    }
+)
 
 COMMON_TYPO_PROVIDERS: tuple[str, ...] = (
     "gmail.com",
@@ -44,6 +86,38 @@ COMMON_TYPO_PROVIDERS: tuple[str, ...] = (
     "mail.com",
     "msn.com",
     "comcast.net",
+)
+
+# Legitimate domains within edit distance 1 of a common provider (R4)
+TYPO_ALLOWLIST_DOMAINS = frozenset(
+    {
+        "aon.com",
+        "email.com",
+        "line.com",
+        "mail.co",
+        "msm.com",
+        "aim.com",
+        "ibm.com",
+        "aws.com",
+        "box.com",
+        "fox.com",
+        "vox.com",
+        "mac.com",
+        "live.co",
+        "zoho.eu",
+        "gmx.de",
+        "gmx.net",
+        "gmx.at",
+        "gmx.ch",
+        "mail.de",
+        "mail.ru",
+        "mail.uk",
+        "pm.me",
+        "me.uk",
+        "tuta.com",
+        "tuta.io",
+        "proton.com",
+    }
 )
 
 FREE_PROVIDER_DOMAINS = frozenset(
@@ -153,7 +227,7 @@ DATA_PATH = Path(__file__).resolve().parent.parent / "data" / "disposable_domain
 
 @lru_cache(maxsize=1)
 def load_disposable_domains() -> frozenset[str]:
-    """Load versioned local disposable email domain blocklist."""
+    """Load versioned local disposable email domain blocklist (preloaded during startup)."""
     with DATA_PATH.open("r", encoding="utf-8") as fh:
         payload = json.load(fh)
     domains = payload.get("domains", [])
@@ -191,27 +265,32 @@ def damerau_levenshtein(a: str, b: str) -> int:
         for j in range(1, len_b + 1):
             cost = 0 if a[i - 1] == b[j - 1] else 1
             best = min(
-                dp[i - 1][j] + 1,      # deletion
-                dp[i][j - 1] + 1,      # insertion
-                dp[i - 1][j - 1] + cost,  # substitution
+                dp[i - 1][j] + 1,
+                dp[i][j - 1] + 1,
+                dp[i - 1][j - 1] + cost,
             )
             if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
-                best = min(best, dp[i - 2][j - 2] + 1)  # transposition
+                best = min(best, dp[i - 2][j - 2] + 1)
             dp[i][j] = best
     return dp[len_a][len_b]
 
 
 def suggest_domain_typo(domain: str) -> str | None:
-    """Return the closest common provider domain when edit distance <= 2 indicates a likely typo."""
+    """Return closest common provider domain when edit distance indicates a likely typo (R4)."""
     normalized = domain.lower().strip(".")
-    if normalized in FREE_PROVIDER_DOMAINS or is_disposable_domain(normalized):
+    if (
+        normalized in FREE_PROVIDER_DOMAINS
+        or normalized in TYPO_ALLOWLIST_DOMAINS
+        or is_disposable_domain(normalized)
+    ):
         return None
 
     best_provider: str | None = None
     best_distance = 3
 
     for provider in COMMON_TYPO_PROVIDERS:
-        max_allowed = 1 if len(provider) <= 7 else 2
+        provider_sld = provider.split(".", 1)[0]
+        max_allowed = 2 if len(provider_sld) >= 6 else 1
         if abs(len(normalized) - len(provider)) > max_allowed:
             continue
         dist = damerau_levenshtein(normalized, provider)
@@ -222,84 +301,102 @@ def suggest_domain_typo(domain: str) -> str | None:
     return best_provider
 
 
-def validate_and_split_email(email: str) -> tuple[bool, str, str]:
-    """Perform RFC-style syntax validation and return (valid, local_part, ascii_domain)."""
+def _is_valid_smtputf8_local(local_part: str) -> bool:
+    """Validate RFC 6531 unquoted non-ASCII local part (no whitespace, controls, or bad dots)."""
+    if local_part.startswith(".") or local_part.endswith(".") or ".." in local_part:
+        return False
+    for ch in local_part:
+        code = ord(ch)
+        if code <= 0x20 or code == 0x7F or ch in _DISALLOWED_LOCAL_CHARS or ch.isspace():
+            return False
+    return True
+
+
+def validate_and_split_email(email: str) -> tuple[bool, str, str, bool]:
+    """Validate email syntax (ASCII + RFC 6531 SMTPUTF8) and return (valid, local, ascii_domain, is_smtputf8)."""
     cleaned = email.strip()
     if not cleaned or len(cleaned) > 254 or cleaned.count("@") != 1:
-        return False, "", ""
+        return False, "", "", False
 
     local_part, raw_domain = cleaned.split("@", 1)
-    if not local_part or len(local_part) > 64 or not raw_domain:
-        return False, "", ""
+    if not local_part or len(local_part.encode("utf-8")) > 64 or not raw_domain:
+        return False, "", "", False
 
-    if not LOCAL_PART_RE.match(local_part):
-        return False, "", ""
+    is_smtputf8 = False
+    if local_part.isascii():
+        if not LOCAL_PART_ASCII_RE.match(local_part):
+            return False, "", "", False
+    else:
+        if not _is_valid_smtputf8_local(local_part):
+            return False, "", "", False
+        is_smtputf8 = True
 
     raw_domain = raw_domain.strip().rstrip(".")
     if not raw_domain or raw_domain.startswith(".") or ".." in raw_domain:
-        return False, "", ""
+        return False, "", "", False
 
     try:
-        ascii_domain = idna.encode(raw_domain.lower()).decode("ascii")
-    except idna.IDNAError:
-        return False, "", ""
-
-    if len(ascii_domain) > 253:
-        return False, "", ""
+        ascii_domain = to_ascii_host(raw_domain)
+    except ValueError:
+        return False, "", "", False
 
     labels = ascii_domain.split(".")
     if len(labels) < 2:
-        return False, "", ""
+        return False, "", "", False
 
     for label in labels:
         if not DOMAIN_LABEL_RE.match(label):
-            return False, "", ""
+            return False, "", "", False
 
     tld = labels[-1]
     if len(tld) < 2 or (not tld.isalpha() and not tld.startswith("xn--")):
-        return False, "", ""
+        return False, "", "", False
 
-    return True, local_part, ascii_domain
+    return True, local_part, ascii_domain, is_smtputf8
 
 
 def normalize_email_address(local_part: str, domain: str) -> tuple[str, bool, str]:
-    """Return (normalized_email, has_alias_tag, base_local_without_tag)."""
+    """Return (normalized_email, has_alias_tag, role_check_local).
+
+    Only strips ``+tag`` in ``normalized_email`` for ``SUBADDRESS_PLUS_DOMAINS`` (R5).
+    Strips dots and canonicalizes ``googlemail.com`` -> ``gmail.com`` for Gmail-family domains.
+    """
     local_lower = local_part.lower()
     domain_lower = domain.lower()
 
     has_alias_tag = "+" in local_lower
-    base_local = local_lower.split("+", 1)[0]
+    base_before_plus = local_lower.split("+", 1)[0]
 
     canonical_domain = "gmail.com" if domain_lower in GMAIL_FAMILY_DOMAINS else domain_lower
     if domain_lower in GMAIL_FAMILY_DOMAINS:
-        canonical_local = base_local.replace(".", "")
+        canonical_local = base_before_plus.replace(".", "")
+    elif domain_lower in SUBADDRESS_PLUS_DOMAINS:
+        canonical_local = base_before_plus
     else:
-        canonical_local = base_local
+        canonical_local = local_lower
 
-    return f"{canonical_local}@{canonical_domain}", has_alias_tag, base_local
+    return f"{canonical_local}@{canonical_domain}", has_alias_tag, base_before_plus
 
 
-async def default_mx_resolver(domain: str, timeout_seconds: float = 3.0) -> list[str]:
-    """Resolve MX records for a domain; ignore RFC 7505 null MX ('.')."""
-    resolver = dns.asyncresolver.Resolver()
-    resolver.timeout = timeout_seconds
-    resolver.lifetime = timeout_seconds
-    try:
-        answers = await resolver.resolve(domain, "MX", lifetime=timeout_seconds)
-        exchanges: list[str] = []
-        for rdata in answers:
-            exchange = str(rdata.exchange).strip().rstrip(".").lower()
-            if exchange:
-                exchanges.append(exchange)
-        return exchanges
-    except (
-        dns.resolver.NoAnswer,
-        dns.resolver.NXDOMAIN,
-        dns.resolver.NoNameservers,
-        dns.exception.Timeout,
-        dns.exception.DNSException,
-    ):
-        return []
+async def _resolve_mx(
+    domain: str,
+    *,
+    dns_client: DNSClientProtocol | None,
+    mx_resolver: MXResolverFn | None,
+    dns_timeout_seconds: float,
+) -> DNSResult:
+    if mx_resolver is not None:
+        raw = await mx_resolver(domain)
+        if isinstance(raw, DNSResult):
+            return raw
+        return dns_found(raw) if raw else dns_nx()
+    if dns_client is not None:
+        return await dns_client.mx(domain)
+    client = DNSClient(
+        resolver=build_default_resolver(dns_timeout_seconds),
+        timeout_seconds=dns_timeout_seconds,
+    )
+    return await client.mx(domain)
 
 
 async def evaluate_email_risk(
@@ -309,20 +406,27 @@ async def evaluate_email_risk(
     cache: RedisCacheClient | None = None,
     cache_ttl_mx_seconds: int = 3600,
     cache_ttl_rdap_seconds: int = 86400,
-    dns_timeout_seconds: float = 3.0,
-    rdap_timeout_seconds: float = 4.0,
-    user_agent: str = "PerimeterReliabilityAPI/1.0",
+    rdap_not_found_cache_seconds: int = 3600,
+    rdap_rate_limit_cache_seconds: int = 60,
+    dns_timeout_seconds: float = 2.5,
+    rdap_deadline_seconds: float = 5.0,
+    rdap_max_response_bytes: int = 262_144,
+    rdap_base_url: str = "https://rdap.org/domain",
+    user_agent: str = "PerimeterReliabilityAPI/1.1",
+    dns_client: DNSClientProtocol | None = None,
     mx_resolver: MXResolverFn | None = None,
     rdap_fetcher: RDAPFetcherFn | None = None,
-) -> tuple[EmailRiskData, list[str]]:
+    rdap_http_client: httpx.AsyncClient | None = None,
+) -> ServiceResult[EmailRiskData]:
     """Evaluate email validity, normalization, typo hints, disposable/role signals, MX, and RDAP age."""
     warnings: list[str] = []
     signals: list[str] = []
+    degraded = False
 
-    valid_syntax, local_part, domain = validate_and_split_email(email)
+    valid_syntax, local_part, domain, is_smtputf8 = validate_and_split_email(email)
     if not valid_syntax:
-        return (
-            EmailRiskData(
+        return ServiceResult(
+            data=EmailRiskData(
                 valid_syntax=False,
                 normalized_email=None,
                 has_alias_tag=False,
@@ -336,62 +440,103 @@ async def evaluate_email_risk(
                 risk_score=100,
                 signals=["invalid_syntax"],
             ),
-            warnings,
+            warnings=warnings,
+            degraded=False,
         )
 
-    normalized_email, has_alias_tag, base_local = normalize_email_address(local_part, domain)
+    normalized_email, has_alias_tag, role_local = normalize_email_address(local_part, domain)
     disposable = is_disposable_domain(domain)
     free_provider = domain in FREE_PROVIDER_DOMAINS
-    role_account = base_local in ROLE_LOCAL_PARTS
+    role_account = role_local in ROLE_LOCAL_PARTS
 
-    suggested_domain = suggest_domain_typo(domain)
-    suggested_email = f"{local_part.lower()}@{suggested_domain}" if suggested_domain else None
-
-    # DNS MX lookup (cached when cache is provided)
-    mx_records: list[str] | None = None
+    # Three-state DNS MX lookup (cached ONLY when authoritative, never on transient DNS error)
+    has_mx: bool | None = None
     mx_cache_key = cache.make_key("mx", domain) if cache else None
-    if cache and mx_cache_key:
-        cached_mx = await cache.get_json(mx_cache_key)
-        if isinstance(cached_mx, list):
-            mx_records = [str(x) for x in cached_mx]
-
-    if mx_records is None:
-        resolver_fn = mx_resolver or (lambda d: default_mx_resolver(d, timeout_seconds=dns_timeout_seconds))
-        mx_records = await resolver_fn(domain)
-        if cache and mx_cache_key:
-            await cache.set_json(mx_cache_key, mx_records, cache_ttl_mx_seconds)
-
-    has_mx = len(mx_records) > 0
+    cached_mx = await cache.get_json(mx_cache_key) if (cache and mx_cache_key) else None
+    if isinstance(cached_mx, dict) and "has_mx" in cached_mx:
+        has_mx = bool(cached_mx["has_mx"])
+    elif isinstance(cached_mx, list):
+        has_mx = len(cached_mx) > 0
+    else:
+        mx_res = await _resolve_mx(
+            domain,
+            dns_client=dns_client,
+            mx_resolver=mx_resolver,
+            dns_timeout_seconds=dns_timeout_seconds,
+        )
+        if mx_res.is_error:
+            has_mx = None
+            degraded = True
+            warnings.append(f"MX DNS lookup failed transiently ({mx_res.error}); has_mx is unknown.")
+        else:
+            has_mx = mx_res.has_records and not mx_res.null_mx
+            if cache and mx_cache_key:
+                await cache.set_json(mx_cache_key, {"has_mx": has_mx}, cache_ttl_mx_seconds)
 
     # Optional best-effort RDAP domain age lookup
+    rdap_info: RDAPInfo | None = None
     domain_age_days: int | None = None
     domain_registered_at: str | None = None
     if include_rdap:
         if rdap_fetcher is not None:
-            rdap_info, rdap_warnings = await rdap_fetcher(domain)
+            fetched = await rdap_fetcher(domain)
+            if isinstance(fetched, ServiceResult):
+                rdap_info = fetched.data
+                warnings.extend(fetched.warnings)
+                degraded = degraded or fetched.degraded
+            else:
+                rdap_info, rdap_warnings = fetched
+                warnings.extend(rdap_warnings)
         else:
-            rdap_info, rdap_warnings = await fetch_rdap_info(
+            rdap_res = await fetch_rdap_info(
                 domain,
                 cache=cache,
                 cache_ttl_seconds=cache_ttl_rdap_seconds,
-                timeout_seconds=rdap_timeout_seconds,
+                not_found_cache_seconds=rdap_not_found_cache_seconds,
+                rate_limit_cache_seconds=rdap_rate_limit_cache_seconds,
+                deadline_seconds=rdap_deadline_seconds,
+                max_response_bytes=rdap_max_response_bytes,
+                base_url=rdap_base_url,
                 user_agent=user_agent,
+                http_client=rdap_http_client,
             )
-        warnings.extend(rdap_warnings)
+            rdap_info = rdap_res.data
+            warnings.extend(rdap_res.warnings)
+            degraded = degraded or rdap_res.degraded
+
         if rdap_info is not None:
             domain_age_days = rdap_info.domain_age_days
             domain_registered_at = rdap_info.registered_at
 
+    # Typo detection with MX / RDAP awareness (R4)
+    candidate_typo = suggest_domain_typo(domain)
+    suggested_email: str | None = None
+    typo_penalty = 0
+    if candidate_typo is not None:
+        if has_mx is False:
+            suggested_email = f"{local_part.lower()}@{candidate_typo}"
+            typo_penalty = 25
+        elif has_mx is True and rdap_info is not None and rdap_info.domain_age_days is not None:
+            # Working mail server + active registration -> suppress false positive
+            suggested_email = None
+        else:
+            # Either MX unknown or RDAP absent: surface suggestion without penalizing working MX
+            suggested_email = f"{local_part.lower()}@{candidate_typo}"
+            typo_penalty = 0 if has_mx is True else 15
+
     # Deterministic weighted risk scoring
     score = 0
+    if is_smtputf8:
+        score += 15
+        signals.append("smtputf8_required")
     if disposable:
         score += 65
         signals.append("disposable_domain")
-    if not has_mx:
+    if has_mx is False:
         score += 35
         signals.append("no_mx_records")
     if suggested_email is not None:
-        score += 25
+        score += typo_penalty
         signals.append("domain_typo_suspected")
     if domain_age_days is not None:
         if domain_age_days < 30:
@@ -410,10 +555,8 @@ async def evaluate_email_risk(
         score += 5
         signals.append("free_provider")
 
-    risk_score = min(100, max(0, score))
-
-    return (
-        EmailRiskData(
+    return ServiceResult(
+        data=EmailRiskData(
             valid_syntax=True,
             normalized_email=normalized_email,
             has_alias_tag=has_alias_tag,
@@ -424,8 +567,9 @@ async def evaluate_email_risk(
             has_mx=has_mx,
             domain_age_days=domain_age_days,
             domain_registered_at=domain_registered_at,
-            risk_score=risk_score,
+            risk_score=min(100, max(0, score)),
             signals=signals,
         ),
-        warnings,
+        warnings=warnings,
+        degraded=degraded,
     )

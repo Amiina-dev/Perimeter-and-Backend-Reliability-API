@@ -1,10 +1,10 @@
-# Perimeter & Reliability API (v1)
+# Perimeter & Reliability API (v1.1)
 
 Deterministic, zero-Playwright, zero-LLM-cost **FastAPI + Redis** security and backend reliability microservice ready for **Render** deployment and **RapidAPI Gateway** monetization.
 
 ## Features & Endpoints
 
-All endpoints return the standardized envelope:
+All responses (success **and** 4xx/5xx errors) share the standardized envelope:
 
 ```json
 {
@@ -19,46 +19,19 @@ All endpoints return the standardized envelope:
 
 | Endpoint | Method | Description | Default Cache TTL |
 | --- | --- | --- | --- |
-| `/health` | `GET` | Liveness + Redis status (`connected` \| `degraded` \| `disabled`) | Not cached |
-| `/v1/url/ssrf-check` | `POST` | Scheme/IP-obfuscation/DNS/CIDR/cloud-metadata & hop-by-hop redirect SSRF validation | `300s` |
-| `/v1/url/headers-audit` | `POST` | SSRF-guarded HTTP security headers (`HSTS`, `CSP`, `XFO`, `XCTO`, `Referrer-Policy`, `Permissions-Policy`, CORS) & TLS expiry/issuer grading (`A`–`F`) | `900s` |
-| `/v1/email/risk` | `POST` | RFC syntax, Gmail/subaddress canonicalization, provider typo suggestions, local disposable blocklist, free/role tagging, cached DNS MX, best-effort RDAP age | `3600s` |
-| `/v1/domain/auth-posture` | `POST` | SPF with RFC 7208 recursive 10-lookup counter & cycle protection, DMARC policy/reporting flags, DKIM selector probes, MX count, RDAP age/registrar | `1800s` |
-| `/v1/webhook/verify` | `POST` | Stateless constant-time HMAC verification (`hmac-sha256`, `hmac-sha512`, `stripe`, `github`) with replay-window enforcement (never logs secrets or full signatures) | Not cached |
+| `/health` | `GET` | Liveness + Redis status (`connected` \| `degraded` \| `disabled`; minimal unauthenticated payload, full metadata when authenticated) | Not cached |
+| `/v1/url/ssrf-check` | `POST` | Scheme/port/IDNA/IP-obfuscation/DNS/CIDR/cloud-metadata & IP-pinned hop-by-hop redirect SSRF validation | `300s` |
+| `/v1/url/headers-audit` | `POST` | SSRF-guarded, IP-pinned HTTP security headers (`HSTS`, `CSP`, `XFO`, `XCTO`, `Referrer-Policy`, `Permissions-Policy`, CORS, multi-header detection) & TLS expiry/issuer grading (`A`–`F`, including expired/untrusted cert inspection) | `900s` |
+| `/v1/email/risk` | `POST` | RFC/SMTPUTF8 syntax, provider-scoped subaddress canonicalization, MX/RDAP-aware typo suggestions, local disposable blocklist, free/role tagging, three-state cached DNS MX, streaming PSL-aware RDAP age | `3600s` |
+| `/v1/domain/auth-posture` | `POST` | Concurrent SPF (RFC 7208 10-lookup, void-lookup, macro, `all`-stop & `redirect=` propagation), DMARC (RFC 7489 policy validation, multi-record check & org-domain fallback), DKIM selector probes, MX count, RDAP age/registrar | `1800s` |
+| `/v1/webhook/verify` | `POST` | Stateless constant-time UTF-8 byte HMAC verification (`hmac-sha256`, `hmac-sha512`, `stripe`, `github`), optional `signed_payload_template`, replay-window enforcement & warnings (never logs secrets or full signatures) | Not cached |
 
-## Architecture
+## Security & Architecture Notes
 
-```text
-app/
-├── main.py                      # FastAPI factory, lifespan, standardized error handlers
-├── config.py                    # Typed Pydantic v2 Settings
-├── logging_config.py            # Structured JSON logging + secret redaction
-├── cache/
-│   └── redis_client.py          # Async Redis / Upstash client with fail-open fallback
-├── data/
-│   └── disposable_domains.json  # Versioned offline burner-domain blocklist
-├── middleware/
-│   ├── request_guard.py         # request_id, max body bytes, JSON nesting depth DoS guard
-│   └── proxy_secret.py          # Constant-time X-RapidAPI-Proxy-Secret enforcement
-├── routers/
-│   ├── url.py
-│   ├── email.py
-│   ├── domain.py
-│   └── webhook.py
-├── schemas/
-│   ├── common.py
-│   ├── url.py
-│   ├── email.py
-│   ├── domain.py
-│   └── webhook.py
-└── services/
-    ├── ssrf.py
-    ├── headers.py
-    ├── email_risk.py
-    ├── dns_auth.py
-    ├── rdap.py
-    └── webhook_verify.py
-```
+- **Middleware order:** `RequestIdMiddleware` (outermost, server-generated UUID4 + `X-Client-Request-ID` capture) -> `ProxySecretMiddleware` (constant-time raw-byte comparison before body buffering; only `/health` and enabled docs routes are public) -> `BodyGuardMiddleware` (enforces `application/json` / `+json` Content-Type, 256 KB max body, and non-recursive JSON depth guard).
+- **CORS:** Intentionally omitted because this API is a server-to-server backend behind RapidAPI Gateway (browsers never call the Render origin directly).
+- **DNS-Rebinding Defense:** Both `/v1/url/ssrf-check` and `/v1/url/headers-audit` pin outbound HTTP and TLS connections directly to a DNS-validated IP while setting `Host` and TLS `sni_hostname` to the original hostname, and disable environment proxy/netrc resolution (`trust_env=False`).
+- **Fail-Open Cache with Circuit Breaker:** Redis uses 0.5 s timeouts and a 30 s circuit breaker; schema-versioned keys (`perimeter:v2:...`) prevent stale shapes across deploys, and transient DNS/RDAP errors (`degraded=True`) are never cached.
 
 ## Local Development
 
@@ -71,111 +44,69 @@ python -m venv .venv
 
 pip install -r requirements-dev.txt
 cp .env.example .env
-uvicorn app.main:app --reload --port 8000
+uvicorn app.main:create_app --factory --reload --port 8000
 ```
 
-Run the test suite:
+Run tests:
 
 ```bash
-pytest
+pytest -v
 ```
 
-## Render Deployment
+Export OpenAPI schema for RapidAPI import (without enabling `/docs` in production):
 
-1. Push this repository to GitHub/GitLab and create a **Blueprint** or **Web Service** on Render using [`render.yaml`](render.yaml) (or Dockerfile directly).
-2. If deploying natively without Docker on Render, set:
-   - **Build Command:** `pip install -r requirements.txt`
-   - **Start Command:** `uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips='*'`
-3. Configure environment variables in Render Dashboard:
-   - `APP_ENV=production`
-   - `ALLOW_DEV_BYPASS=false`
-   - `ENABLE_DOCS=false` (set `true` on staging if you want `/docs` and `/openapi.json` exposed)
-   - `RAPIDAPI_PROXY_SECRET=<your-rapidapi-proxy-secret>`
-   - `REDIS_URL=rediss://default:<password>@<upstash-host>:6379` (Upstash or Render Key Value; optional — the service degrades cleanly if unreachable)
+```bash
+python scripts/export_openapi.py -o openapi.json
+```
 
-## RapidAPI Gateway Setup
+Refresh the offline Public Suffix List snapshot (ICANN section only):
 
-1. In **RapidAPI Studio**, create a new API and set the **Base URL** to your Render service URL (e.g., `https://perimeter-reliability-api.onrender.com`).
-2. Under **Gateway -> Firewall / Security**, copy the generated **X-RapidAPI-Proxy-Secret** value and set it as `RAPIDAPI_PROXY_SECRET` in Render.
-3. RapidAPI automatically injects `X-RapidAPI-Proxy-Secret` on every proxied request. Direct public requests missing the header receive `401 MISSING_PROXY_SECRET`; invalid values receive `403 INVALID_PROXY_SECRET`.
-4. Import `/openapi.json` (temporarily enable `ENABLE_DOCS=true` on staging or generate locally) into RapidAPI Studio to register all 5 POST endpoints.
+```bash
+python scripts/update_psl.py
+```
+
+## Render Deployment & RapidAPI Gateway Setup
+
+1. Deploy with [`render.yaml`](render.yaml) (defines `perimeter-reliability-api` for production with `ENABLE_DOCS=false`, and `perimeter-reliability-api-staging` with `ENABLE_DOCS=true`).
+2. Startup fails fast outside local dev (`local` / `dev` / `development`) if `RAPIDAPI_PROXY_SECRET` is missing or shorter than 16 characters, or if `ALLOW_DEV_BYPASS=true` is set.
+3. In **RapidAPI Studio**, set the **Base URL** to your Render URL, copy the generated **X-RapidAPI-Proxy-Secret** into Render's `RAPIDAPI_PROXY_SECRET` env var, and import `openapi.json` (generated via `scripts/export_openapi.py`).
 
 ## Example `curl` Calls
 
-Set your base URL and secret:
-
 ```bash
 export API_URL="http://localhost:8000"
-export PROXY_SECRET="change-me-in-production"
-```
+export PROXY_SECRET="change-me-in-production-min16"
 
-### 1. Health Check
-
-```bash
+# Health check (redacted when unauthenticated; full metadata with secret)
 curl -s "$API_URL/health"
-```
 
-### 2. SSRF Check (`POST /v1/url/ssrf-check`)
-
-```bash
+# SSRF check
 curl -s -X POST "$API_URL/v1/url/ssrf-check" \
   -H "Content-Type: application/json" \
   -H "X-RapidAPI-Proxy-Secret: $PROXY_SECRET" \
-  -d '{
-    "url": "http://169.254.169.254/latest/meta-data/",
-    "follow_redirects": false,
-    "max_hops": 3
-  }'
-```
+  -d '{"url": "http://169.254.169.254/latest/meta-data/", "follow_redirects": false, "max_hops": 3}'
 
-### 3. Security Headers & TLS Audit (`POST /v1/url/headers-audit`)
-
-```bash
+# Security headers & TLS audit
 curl -s -X POST "$API_URL/v1/url/headers-audit" \
   -H "Content-Type: application/json" \
   -H "X-RapidAPI-Proxy-Secret: $PROXY_SECRET" \
-  -d '{
-    "url": "https://example.com"
-  }'
-```
+  -d '{"url": "https://example.com"}'
 
-### 4. Email Risk Scoring (`POST /v1/email/risk`)
-
-```bash
+# Email risk scoring
 curl -s -X POST "$API_URL/v1/email/risk" \
   -H "Content-Type: application/json" \
   -H "X-RapidAPI-Proxy-Secret: $PROXY_SECRET" \
-  -d '{
-    "email": "Jane.Doe+signup@gmial.com",
-    "include_rdap": true
-  }'
-```
+  -d '{"email": "Jane.Doe+signup@gmail.com", "include_rdap": true}'
 
-### 5. Domain Authentication Posture (`POST /v1/domain/auth-posture`)
-
-```bash
+# Domain authentication posture
 curl -s -X POST "$API_URL/v1/domain/auth-posture" \
   -H "Content-Type: application/json" \
   -H "X-RapidAPI-Proxy-Secret: $PROXY_SECRET" \
-  -d '{
-    "domain": "https://example.com/login",
-    "selectors": ["default", "google", "selector1", "selector2"],
-    "include_rdap": true
-  }'
-```
+  -d '{"domain": "https://example.com/login", "selectors": ["default", "google", "selector1", "selector2"], "include_rdap": true}'
 
-### 6. Webhook Signature Verification (`POST /v1/webhook/verify`)
-
-```bash
-# GitHub HMAC-SHA256 example
+# Webhook verification (GitHub)
 curl -s -X POST "$API_URL/v1/webhook/verify" \
   -H "Content-Type: application/json" \
   -H "X-RapidAPI-Proxy-Secret: $PROXY_SECRET" \
-  -d '{
-    "payload": "{\"event\":\"push\"}",
-    "signature": "sha256=<hex_digest>",
-    "secret": "whsec_example",
-    "scheme": "github",
-    "tolerance_seconds": 300
-  }'
+  -d '{"payload": "{\"event\":\"push\"}", "signature": "sha256=<hex_digest>", "secret": "whsec_example", "scheme": "github", "tolerance_seconds": 300}'
 ```

@@ -4,17 +4,29 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 DEFAULT_DKIM_SELECTORS = ["default", "google", "selector1", "selector2"]
 
 
 class DomainAuthPostureRequest(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {
+                    "domain": "example.com",
+                    "selectors": ["default", "google", "selector1", "selector2"],
+                    "include_rdap": True,
+                }
+            ]
+        }
+    )
+
     domain: str = Field(..., min_length=1, max_length=512, description="Domain name or URL to evaluate.")
     selectors: list[str] | None = Field(
         default=None,
-        max_length=20,
-        description="Optional DKIM selectors to probe (defaults to default, google, selector1, selector2).",
+        max_length=10,
+        description="Optional DKIM selectors to probe (max 10; defaults to default, google, selector1, selector2).",
     )
     include_rdap: bool = Field(
         default=True,
@@ -53,6 +65,7 @@ class SPFPosture(BaseModel):
     policy: str | None = None
     all_tag: str | None = None
     dns_lookup_count: int = 0
+    void_lookup_count: int = 0
     exceeds_limit: bool = False
     permerror_risk: bool = False
     permerror_reasons: list[str] = Field(default_factory=list)
@@ -61,6 +74,9 @@ class SPFPosture(BaseModel):
 
 class DMARCPosture(BaseModel):
     present: bool
+    valid: bool = False
+    errors: list[str] = Field(default_factory=list)
+    inherited_from: str | None = None
     record: str | None = None
     p: str | None = None
     sp: str | None = None
@@ -84,7 +100,10 @@ class DomainAuthPostureData(BaseModel):
     spf: SPFPosture
     dmarc: DMARCPosture
     dkim_found: list[str] = Field(default_factory=list)
-    mx_count: int = 0
+    mx_count: int | None = Field(
+        default=0,
+        description="Number of usable MX hosts, or None if MX lookup failed transiently.",
+    )
     rdap: RDAPSummary | None = None
     spoofing_risk: Literal["low", "medium", "high", "critical"]
     recommendations: list[str] = Field(default_factory=list)

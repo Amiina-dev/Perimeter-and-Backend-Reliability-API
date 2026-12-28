@@ -1,24 +1,49 @@
-"""Deterministic SSRF defense service with IP obfuscation, DNS, CIDR, and redirect-hop checks."""
+"""Deterministic SSRF defense service with IP pinning, IDNA re-checks, port policy, and deadlines.
+
+Key security guarantees:
+- Eliminates DNS-rebinding TOCTOU by connecting outbound HTTP requests directly to a
+  DNS-validated IP with explicit ``Host`` header and TLS ``sni_hostname`` (C1).
+- Re-runs obfuscation, IP-literal, and blocked-hostname checks AFTER IDNA/UTS-46 folding
+  (catching ``127。0。0。1``) and rejects single-label hostnames like ``http://redis/`` (C2).
+- Wraps outbound checks in an overall ``asyncio.timeout`` wall-clock deadline (C4).
+- Uses ``trust_env=False`` on all HTTP clients (C5).
+- Distinguishes DNS timeouts/errors (``degraded=True``) from NXDOMAIN/NoAnswer (C6).
+- Restricts outbound ports to an explicit allowlist (default 80, 443, 8080, 8443) and uses
+  ``HEAD`` with ``GET`` fallback on HTTP 405 when chasing redirects (A8).
+"""
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import re
-from typing import Awaitable, Callable
-from urllib.parse import urljoin, urlsplit
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from typing import AsyncIterator, Awaitable, Callable
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
-import dns.asyncresolver
-import dns.exception
 import httpx
-import idna
 
 from app.schemas.url import RedirectHop, SSRFCheckData
+from app.services.dns_client import (
+    DNSClient,
+    DNSClientProtocol,
+    DNSResult,
+    DNSStatus,
+    build_default_resolver,
+    dns_found,
+    dns_nx,
+)
+from app.services.domain_utils import DEFAULT_PORTS, to_ascii_host
+from app.services.result import ServiceResult
 
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
-DNSResolverFn = Callable[[str], Awaitable[list[str]]]
+DNSResolverFn = Callable[[str], Awaitable[list[str] | DNSResult]]
 
 ALLOWED_SCHEMES = frozenset({"http", "https"})
+DEFAULT_ALLOWED_PORTS = frozenset({80, 443, 8080, 8443})
 REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
+HARD_MAX_REDIRECT_HOPS = 5
 
 CLOUD_METADATA_IPS = frozenset(
     {
@@ -86,6 +111,27 @@ OCTAL_ONLY_RE = re.compile(r"^0[0-7]+$")
 NUMERIC_PART_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|0[0-7]*|[1-9]\d*)$")
 
 
+@dataclass(frozen=True)
+class URLValidationOutcome:
+    safe: bool
+    scheme: str
+    ascii_host: str | None
+    port: int | None
+    resolved_ips: list[str] = field(default_factory=list)
+    blocked_reasons: list[str] = field(default_factory=list)
+    dns_error: bool = False
+
+
+def _dedupe(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
 def _extract_raw_host(netloc: str) -> str:
     """Extract raw host portion from netloc without normalizing IP literals."""
     hostport = netloc.rsplit("@", 1)[-1]
@@ -110,7 +156,6 @@ def detect_ip_obfuscation(raw_host: str) -> list[str]:
         reasons.append("ipv6_zone_id_not_allowed")
         return reasons
 
-    # Check IPv6 literal (including IPv6-mapped IPv4 such as ::ffff:127.0.0.1 or ::ffff:7f00:1)
     if ":" in host:
         try:
             ip_obj = ipaddress.ip_address(host)
@@ -120,7 +165,6 @@ def detect_ip_obfuscation(raw_host: str) -> list[str]:
             reasons.append("malformed_ipv6_literal")
         return reasons
 
-    # Single-token decimal / hex / octal integer IPs (e.g. 2130706433, 0x7f000001, 017700000001)
     if HEX_ONLY_RE.match(host):
         reasons.append("ip_obfuscation_hex")
         return reasons
@@ -131,7 +175,6 @@ def detect_ip_obfuscation(raw_host: str) -> list[str]:
         reasons.append("ip_obfuscation_decimal")
         return reasons
 
-    # Dotted numeric forms: check for hex/octal octets or abbreviated 2-3 part IPv4 (e.g. 127.1)
     parts = host.split(".")
     if 2 <= len(parts) <= 4 and all(NUMERIC_PART_RE.match(p) for p in parts):
         has_hex = any(p.lower().startswith("0x") for p in parts)
@@ -168,7 +211,6 @@ def classify_ip(ip_str: str) -> list[str]:
             if ip in network:
                 reasons.append(reason)
 
-        # Unwrap embedded IPv4 addresses (IPv4-mapped, 6to4, Teredo)
         embedded_v4: list[ipaddress.IPv4Address] = []
         if ip.ipv4_mapped is not None:
             embedded_v4.append(ip.ipv4_mapped)
@@ -188,37 +230,13 @@ def classify_ip(ip_str: str) -> list[str]:
     return _dedupe(reasons)
 
 
-def _dedupe(items: list[str]) -> list[str]:
-    seen: set[str] = set()
-    out: list[str] = []
-    for item in items:
-        if item not in seen:
-            seen.add(item)
-            out.append(item)
-    return out
-
-
-async def default_dns_resolver(hostname: str, timeout_seconds: float = 3.0) -> list[str]:
-    """Resolve both A and AAAA DNS records asynchronously with strict timeout."""
-    resolver = dns.asyncresolver.Resolver()
-    resolver.timeout = timeout_seconds
-    resolver.lifetime = timeout_seconds
-
-    ips: list[str] = []
-    for rdtype in ("A", "AAAA"):
-        try:
-            answers = await resolver.resolve(hostname, rdtype, lifetime=timeout_seconds)
-            for rdata in answers:
-                ips.append(rdata.to_text())
-        except (
-            dns.resolver.NoAnswer,
-            dns.resolver.NXDOMAIN,
-            dns.resolver.NoNameservers,
-            dns.exception.Timeout,
-            dns.exception.DNSException,
-        ):
-            continue
-    return _dedupe(ips)
+def _check_blocked_hostname(host: str) -> list[str]:
+    reasons: list[str] = []
+    if host in BLOCKED_HOSTNAMES or host.endswith(BLOCKED_HOSTNAME_SUFFIXES):
+        reasons.append("blocked_internal_hostname")
+        if host in {"metadata.google.internal", "metadata.goog", "metadata", "instance-data"}:
+            reasons.append("cloud_metadata_ip")
+    return reasons
 
 
 def _compute_risk_score(blocked_reasons: list[str], *, scheme: str) -> int:
@@ -228,6 +246,7 @@ def _compute_risk_score(blocked_reasons: list[str], *, scheme: str) -> int:
     weights = {
         "cloud_metadata_ip": 100,
         "blocked_internal_hostname": 95,
+        "single_label_hostname_not_allowed": 90,
         "loopback_ipv4": 95,
         "loopback_ipv6": 95,
         "ip_obfuscation_ipv6_mapped": 95,
@@ -236,6 +255,7 @@ def _compute_risk_score(blocked_reasons: list[str], *, scheme: str) -> int:
         "ip_obfuscation_octal": 95,
         "ip_obfuscation_abbreviated_ipv4": 90,
         "disallowed_scheme": 95,
+        "disallowed_port": 85,
         "url_control_characters": 95,
         "url_backslash_not_allowed": 95,
         "embedded_credentials_not_allowed": 85,
@@ -251,82 +271,102 @@ def _compute_risk_score(blocked_reasons: list[str], *, scheme: str) -> int:
         "redirect_loop_detected": 75,
         "max_redirect_hops_exceeded": 65,
         "dns_resolution_failed": 70,
+        "dns_lookup_error": 70,
+        "deadline_exceeded": 65,
     }
-    score = max((weights.get(r, 80) for r in blocked_reasons), default=80)
-    return min(100, max(0, score))
+    return min(100, max(0, max((weights.get(r, 80) for r in blocked_reasons), default=80)))
+
+
+async def _resolve_addresses(
+    ascii_host: str,
+    *,
+    dns_client: DNSClientProtocol | None,
+    dns_resolver: DNSResolverFn | None,
+    dns_timeout_seconds: float,
+) -> DNSResult:
+    if dns_resolver is not None:
+        raw = await dns_resolver(ascii_host)
+        if isinstance(raw, DNSResult):
+            return raw
+        return dns_found(raw) if raw else dns_nx()
+    if dns_client is not None:
+        return await dns_client.a_aaaa(ascii_host)
+    client = DNSClient(
+        resolver=build_default_resolver(dns_timeout_seconds),
+        timeout_seconds=dns_timeout_seconds,
+    )
+    return await client.a_aaaa(ascii_host)
 
 
 async def validate_single_url(
     url: str,
     *,
+    dns_client: DNSClientProtocol | None = None,
     dns_resolver: DNSResolverFn | None = None,
-    dns_timeout_seconds: float = 3.0,
-) -> tuple[bool, str, list[str], list[str]]:
-    """Validate a single URL without making an HTTP request.
-
-    Returns: (safe, scheme, resolved_ips, blocked_reasons)
-    """
+    dns_timeout_seconds: float = 2.5,
+    allowed_ports: frozenset[int] | set[int] | list[int] | None = None,
+) -> URLValidationOutcome:
+    """Validate a single URL without making an HTTP request."""
     blocked_reasons: list[str] = []
     resolved_ips: list[str] = []
+    port_allowlist = frozenset(allowed_ports) if allowed_ports is not None else DEFAULT_ALLOWED_PORTS
 
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in url):
-        blocked_reasons.append("url_control_characters")
-        return False, "", [], blocked_reasons
+        return URLValidationOutcome(False, "", None, None, [], ["url_control_characters"])
 
     if "\\" in url:
-        blocked_reasons.append("url_backslash_not_allowed")
-        return False, "", [], blocked_reasons
+        return URLValidationOutcome(False, "", None, None, [], ["url_backslash_not_allowed"])
 
     try:
         parsed = urlsplit(url)
     except ValueError:
-        blocked_reasons.append("malformed_url")
-        return False, "", [], blocked_reasons
+        return URLValidationOutcome(False, "", None, None, [], ["malformed_url"])
 
     scheme = parsed.scheme.lower()
     if scheme not in ALLOWED_SCHEMES:
-        blocked_reasons.append("disallowed_scheme")
-        return False, scheme, [], blocked_reasons
+        return URLValidationOutcome(False, scheme, None, None, [], ["disallowed_scheme"])
 
     if not parsed.netloc:
-        blocked_reasons.append("missing_hostname")
-        return False, scheme, [], blocked_reasons
+        return URLValidationOutcome(False, scheme, None, None, [], ["missing_hostname"])
 
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         blocked_reasons.append("embedded_credentials_not_allowed")
 
-    # Validate explicit port if present
     try:
-        port = parsed.port
-        if port is not None and not (1 <= port <= 65535):
+        explicit_port = parsed.port
+        effective_port = explicit_port if explicit_port is not None else DEFAULT_PORTS[scheme]
+        if not (1 <= effective_port <= 65535):
             blocked_reasons.append("invalid_port")
+        elif effective_port not in port_allowlist:
+            blocked_reasons.append("disallowed_port")
     except ValueError:
+        effective_port = None
         blocked_reasons.append("invalid_port")
 
     raw_host = _extract_raw_host(parsed.netloc)
     if not raw_host:
         blocked_reasons.append("missing_hostname")
-        return False, scheme, [], _dedupe(blocked_reasons)
+        return URLValidationOutcome(False, scheme, None, effective_port, [], _dedupe(blocked_reasons))
 
-    # Check IP obfuscation before any normalization
+    # 1. Pre-IDNA obfuscation check
     obfuscation_reasons = detect_ip_obfuscation(raw_host)
     if obfuscation_reasons:
         blocked_reasons.extend(obfuscation_reasons)
-        # If it is a valid IPv6-mapped literal, also classify the underlying IP for clearer diagnostics
         try:
             ip_obj = ipaddress.ip_address(raw_host)
             resolved_ips.append(str(ip_obj))
             blocked_reasons.extend(classify_ip(str(ip_obj)))
         except ValueError:
             pass
-        return False, scheme, _dedupe(resolved_ips), _dedupe(blocked_reasons)
+        return URLValidationOutcome(
+            False, scheme, None, effective_port, _dedupe(resolved_ips), _dedupe(blocked_reasons)
+        )
 
     normalized_host = raw_host.strip().lower().rstrip(".")
 
-    # Check direct IP literal (IPv4 or IPv6)
-    direct_ip: IPAddress | None = None
+    # 2. Direct IP literal check (IPv4 or IPv6)
     try:
-        direct_ip = ipaddress.ip_address(normalized_host)
+        direct_ip: IPAddress | None = ipaddress.ip_address(normalized_host)
     except ValueError:
         direct_ip = None
 
@@ -334,36 +374,131 @@ async def validate_single_url(
         resolved_ips = [str(direct_ip)]
         blocked_reasons.extend(classify_ip(str(direct_ip)))
         blocked_reasons = _dedupe(blocked_reasons)
-        return len(blocked_reasons) == 0, scheme, resolved_ips, blocked_reasons
+        return URLValidationOutcome(
+            len(blocked_reasons) == 0, scheme, str(direct_ip), effective_port, resolved_ips, blocked_reasons
+        )
 
-    # Check known internal/metadata hostnames
-    if normalized_host in BLOCKED_HOSTNAMES or normalized_host.endswith(BLOCKED_HOSTNAME_SUFFIXES):
-        blocked_reasons.append("blocked_internal_hostname")
-        if normalized_host in {"metadata.google.internal", "metadata.goog", "metadata", "instance-data"}:
-            blocked_reasons.append("cloud_metadata_ip")
-        return False, scheme, [], _dedupe(blocked_reasons)
+    # 3. Pre-IDNA blocked hostname check
+    host_blocks = _check_blocked_hostname(normalized_host)
+    if host_blocks:
+        blocked_reasons.extend(host_blocks)
+        return URLValidationOutcome(False, scheme, None, effective_port, [], _dedupe(blocked_reasons))
 
-    # Convert Unicode IDN hostnames to ASCII punycode
+    # 4. Fold IDNA (UTS-46) and cross-check against httpx.URL's parsed host (C2)
     try:
-        ascii_host = idna.encode(normalized_host).decode("ascii")
-    except idna.IDNAError:
+        ascii_host = to_ascii_host(normalized_host)
+    except ValueError:
         blocked_reasons.append("invalid_hostname")
-        return False, scheme, [], _dedupe(blocked_reasons)
+        return URLValidationOutcome(False, scheme, None, effective_port, [], _dedupe(blocked_reasons))
 
-    # Resolve A and AAAA records
-    resolver_fn = dns_resolver or (lambda host: default_dns_resolver(host, timeout_seconds=dns_timeout_seconds))
-    ips = await resolver_fn(ascii_host)
-    resolved_ips = _dedupe(ips)
+    try:
+        httpx_host = httpx.URL(url).host.rstrip(".").lower()
+    except (httpx.InvalidURL, ValueError):
+        blocked_reasons.append("malformed_url")
+        return URLValidationOutcome(False, scheme, None, effective_port, [], _dedupe(blocked_reasons))
 
+    # 5. Re-run obfuscation, IP-literal, and blocked-hostname checks on BOTH folded hosts (C2)
+    for candidate in _dedupe([h for h in (ascii_host, httpx_host) if h]):
+        post_obf = detect_ip_obfuscation(candidate)
+        if post_obf:
+            blocked_reasons.extend(post_obf)
+        try:
+            folded_ip = ipaddress.ip_address(candidate)
+            resolved_ips.append(str(folded_ip))
+            blocked_reasons.extend(classify_ip(str(folded_ip)))
+            return URLValidationOutcome(
+                len(blocked_reasons) == 0,
+                scheme,
+                str(folded_ip),
+                effective_port,
+                _dedupe(resolved_ips),
+                _dedupe(blocked_reasons),
+            )
+        except ValueError:
+            pass
+        blocked_reasons.extend(_check_blocked_hostname(candidate))
+        if "." not in candidate:
+            blocked_reasons.append("single_label_hostname_not_allowed")
+
+    if blocked_reasons:
+        return URLValidationOutcome(
+            False, scheme, ascii_host, effective_port, _dedupe(resolved_ips), _dedupe(blocked_reasons)
+        )
+
+    # 6. Resolve DNS A & AAAA records (three-state)
+    dns_res = await _resolve_addresses(
+        ascii_host,
+        dns_client=dns_client,
+        dns_resolver=dns_resolver,
+        dns_timeout_seconds=dns_timeout_seconds,
+    )
+    if dns_res.is_error:
+        blocked_reasons.append("dns_lookup_error")
+        return URLValidationOutcome(
+            False, scheme, ascii_host, effective_port, [], _dedupe(blocked_reasons), dns_error=True
+        )
+
+    resolved_ips = _dedupe(list(dns_res.records))
     if not resolved_ips:
         blocked_reasons.append("dns_resolution_failed")
-        return False, scheme, [], _dedupe(blocked_reasons)
+        return URLValidationOutcome(False, scheme, ascii_host, effective_port, [], _dedupe(blocked_reasons))
 
     for ip_str in resolved_ips:
         blocked_reasons.extend(classify_ip(ip_str))
 
     blocked_reasons = _dedupe(blocked_reasons)
-    return len(blocked_reasons) == 0, scheme, resolved_ips, blocked_reasons
+    return URLValidationOutcome(
+        len(blocked_reasons) == 0, scheme, ascii_host, effective_port, resolved_ips, blocked_reasons
+    )
+
+
+def build_pinned_request_params(url: str, validated_ip: str) -> tuple[str, dict[str, str], dict[str, object]]:
+    """Construct IP-pinned URL, ASCII Host header, Connection: close, and TLS ``sni_hostname`` (C1)."""
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    raw_host = (parsed.hostname or "").strip().rstrip(".")
+    original_host = raw_host
+    if raw_host and ":" not in raw_host:
+        try:
+            ipaddress.ip_address(raw_host)
+        except ValueError:
+            original_host = to_ascii_host(raw_host)
+    port = parsed.port or DEFAULT_PORTS[scheme]
+
+    ip_literal = f"[{validated_ip}]" if ":" in validated_ip else validated_ip
+    pinned_netloc = f"{ip_literal}:{port}"
+    pinned_url = urlunsplit((scheme, pinned_netloc, parsed.path or "/", parsed.query, ""))
+
+    host_is_default_port = port == DEFAULT_PORTS[scheme]
+    orig_host_hdr = f"[{original_host}]" if ":" in original_host else original_host
+    host_header = orig_host_hdr if host_is_default_port else f"{orig_host_hdr}:{port}"
+
+    headers = {"Host": host_header, "Connection": "close"}
+    extensions: dict[str, object] = {}
+    if scheme == "https" and original_host:
+        extensions["sni_hostname"] = original_host
+    return pinned_url, headers, extensions
+
+
+@asynccontextmanager
+async def pinned_request(
+    client: httpx.AsyncClient,
+    url: str,
+    validated_ip: str,
+    *,
+    method: str = "HEAD",
+    fallback_get_on_405: bool = True,
+) -> AsyncIterator[httpx.Response]:
+    """Stream an HTTP request pinned to ``validated_ip`` with original Host and SNI (C1, A8)."""
+    pinned_url, headers, extensions = build_pinned_request_params(url, validated_ip)
+    async with client.stream(method, pinned_url, headers=headers, extensions=extensions) as resp:
+        if method == "HEAD" and fallback_get_on_405 and resp.status_code == 405:
+            pass
+        else:
+            yield resp
+            return
+    async with client.stream("GET", pinned_url, headers=headers, extensions=extensions) as get_resp:
+        yield get_resp
 
 
 async def check_ssrf(
@@ -371,21 +506,26 @@ async def check_ssrf(
     *,
     follow_redirects: bool = False,
     max_hops: int = 3,
+    dns_client: DNSClientProtocol | None = None,
     dns_resolver: DNSResolverFn | None = None,
     http_client: httpx.AsyncClient | None = None,
-    dns_timeout_seconds: float = 3.0,
-    http_timeout_seconds: float = 6.0,
-    user_agent: str = "PerimeterReliabilityAPI/1.0",
-) -> tuple[SSRFCheckData, list[str]]:
-    """Evaluate SSRF safety of a URL, optionally validating every redirect hop before requesting."""
+    dns_timeout_seconds: float = 2.5,
+    http_timeout_seconds: float = 5.0,
+    deadline_seconds: float = 10.0,
+    allowed_ports: frozenset[int] | set[int] | list[int] | None = None,
+    user_agent: str = "PerimeterReliabilityAPI/1.1",
+) -> ServiceResult[SSRFCheckData]:
+    """Evaluate SSRF safety of a URL, optionally following redirects with IP pinning per hop."""
     warnings: list[str] = []
     redirect_chain: list[RedirectHop] = []
     all_resolved_ips: list[str] = []
     all_blocked_reasons: list[str] = []
+    degraded = False
 
     current_url = url
     visited_urls: set[str] = set()
     first_scheme = ""
+    hop_limit = min(max(0, max_hops), HARD_MAX_REDIRECT_HOPS) if follow_redirects else 0
 
     owns_client = http_client is None and follow_redirects
     client = (
@@ -393,7 +533,9 @@ async def check_ssrf(
         if http_client is not None
         else (
             httpx.AsyncClient(
-                timeout=httpx.Timeout(http_timeout_seconds),
+                trust_env=False,
+                timeout=httpx.Timeout(connect=3.0, read=http_timeout_seconds, write=3.0, pool=2.0),
+                limits=httpx.Limits(max_keepalive_connections=0),
                 follow_redirects=False,
                 headers={"User-Agent": user_agent},
             )
@@ -403,94 +545,111 @@ async def check_ssrf(
     )
 
     try:
-        hop_limit = max_hops if follow_redirects else 0
-        for hop in range(hop_limit + 1):
-            safe, scheme, resolved_ips, blocked_reasons = await validate_single_url(
-                current_url,
-                dns_resolver=dns_resolver,
-                dns_timeout_seconds=dns_timeout_seconds,
-            )
-            if hop == 0:
-                first_scheme = scheme
-
-            all_resolved_ips.extend(resolved_ips)
-
-            if not safe:
-                if hop > 0:
-                    all_blocked_reasons.append("redirect_target_blocked")
-                all_blocked_reasons.extend(blocked_reasons)
-                redirect_chain.append(
-                    RedirectHop(
-                        hop=hop,
-                        url=current_url,
-                        status_code=None,
-                        location=None,
-                        resolved_ips=resolved_ips,
-                        safe=False,
-                        blocked_reasons=blocked_reasons,
-                    )
+        async with asyncio.timeout(deadline_seconds):
+            for hop in range(hop_limit + 1):
+                outcome = await validate_single_url(
+                    current_url,
+                    dns_client=dns_client,
+                    dns_resolver=dns_resolver,
+                    dns_timeout_seconds=dns_timeout_seconds,
+                    allowed_ports=allowed_ports,
                 )
-                break
+                if hop == 0:
+                    first_scheme = outcome.scheme
 
-            if not follow_redirects:
-                break
+                all_resolved_ips.extend(outcome.resolved_ips)
+                if outcome.dns_error:
+                    degraded = True
+                    warnings.append(f"DNS lookup timed out or failed transiently at hop {hop}.")
 
-            visited_urls.add(current_url)
-            assert client is not None
-            try:
-                async with client.stream("GET", current_url) as response:
-                    status_code = response.status_code
-                    location_header = response.headers.get("location")
-            except (httpx.TimeoutException, httpx.HTTPError) as exc:
-                warnings.append(f"HTTP fetch failed at hop {hop}: {type(exc).__name__}")
-                redirect_chain.append(
-                    RedirectHop(
-                        hop=hop,
-                        url=current_url,
-                        status_code=None,
-                        location=None,
-                        resolved_ips=resolved_ips,
-                        safe=True,
-                        blocked_reasons=[],
+                if not outcome.safe:
+                    if hop > 0:
+                        all_blocked_reasons.append("redirect_target_blocked")
+                    all_blocked_reasons.extend(outcome.blocked_reasons)
+                    redirect_chain.append(
+                        RedirectHop(
+                            hop=hop,
+                            url=current_url,
+                            status_code=None,
+                            location=None,
+                            resolved_ips=outcome.resolved_ips,
+                            safe=False,
+                            blocked_reasons=outcome.blocked_reasons,
+                        )
                     )
-                )
-                break
+                    break
 
-            if status_code in REDIRECT_STATUS_CODES and location_header:
-                next_url = urljoin(current_url, location_header.strip())
+                if not follow_redirects:
+                    break
+
+                visited_urls.add(current_url)
+                assert client is not None
+                validated_ip = outcome.resolved_ips[0]
+                try:
+                    async with pinned_request(
+                        client,
+                        current_url,
+                        validated_ip,
+                        method="HEAD",
+                        fallback_get_on_405=True,
+                    ) as response:
+                        status_code = response.status_code
+                        location_header = response.headers.get("location")
+                except (httpx.TimeoutException, httpx.HTTPError) as exc:
+                    degraded = True
+                    warnings.append(f"HTTP fetch failed at hop {hop}: {type(exc).__name__}")
+                    redirect_chain.append(
+                        RedirectHop(
+                            hop=hop,
+                            url=current_url,
+                            status_code=None,
+                            location=None,
+                            resolved_ips=outcome.resolved_ips,
+                            safe=True,
+                            blocked_reasons=[],
+                        )
+                    )
+                    break
+
+                if status_code in REDIRECT_STATUS_CODES and location_header:
+                    next_url = urljoin(current_url, location_header.strip())
+                    redirect_chain.append(
+                        RedirectHop(
+                            hop=hop,
+                            url=current_url,
+                            status_code=status_code,
+                            location=next_url,
+                            resolved_ips=outcome.resolved_ips,
+                            safe=True,
+                            blocked_reasons=[],
+                        )
+                    )
+                    if next_url in visited_urls:
+                        all_blocked_reasons.append("redirect_loop_detected")
+                        break
+                    if hop >= hop_limit:
+                        all_blocked_reasons.append("max_redirect_hops_exceeded")
+                        warnings.append(f"Redirect chain exceeded max_hops ({hop_limit}).")
+                        break
+                    current_url = next_url
+                    continue
+
                 redirect_chain.append(
                     RedirectHop(
                         hop=hop,
                         url=current_url,
                         status_code=status_code,
-                        location=next_url,
-                        resolved_ips=resolved_ips,
+                        location=None,
+                        resolved_ips=outcome.resolved_ips,
                         safe=True,
                         blocked_reasons=[],
                     )
                 )
-                if next_url in visited_urls:
-                    all_blocked_reasons.append("redirect_loop_detected")
-                    break
-                if hop >= max_hops:
-                    all_blocked_reasons.append("max_redirect_hops_exceeded")
-                    warnings.append(f"Redirect chain exceeded max_hops ({max_hops}).")
-                    break
-                current_url = next_url
-                continue
-
-            redirect_chain.append(
-                RedirectHop(
-                    hop=hop,
-                    url=current_url,
-                    status_code=status_code,
-                    location=None,
-                    resolved_ips=resolved_ips,
-                    safe=True,
-                    blocked_reasons=[],
-                )
-            )
-            break
+                break
+    except TimeoutError:
+        degraded = True
+        all_blocked_reasons.append("deadline_exceeded")
+        warnings.append(f"SSRF check exceeded wall-clock deadline of {deadline_seconds}s.")
     finally:
         if owns_client and client is not None:
             await client.aclose()
@@ -500,13 +659,14 @@ async def check_ssrf(
     is_safe = len(deduped_reasons) == 0
     risk_score = _compute_risk_score(deduped_reasons, scheme=first_scheme)
 
-    return (
-        SSRFCheckData(
+    return ServiceResult(
+        data=SSRFCheckData(
             safe=is_safe,
             risk_score=risk_score,
             resolved_ips=deduped_ips,
             blocked_reasons=deduped_reasons,
             redirect_chain=redirect_chain,
         ),
-        warnings,
+        warnings=warnings,
+        degraded=degraded,
     )
