@@ -3,7 +3,7 @@ services:
     name: perimeter-reliability-api
     runtime: docker
     region: oregon
-    plan: starter
+    plan: free
     numInstances: 1
     maxShutdownDelaySeconds: 30
     healthCheckPath: /health
