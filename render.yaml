@@ -5,7 +5,7 @@ services:
     region: oregon
     plan: free
     numInstances: 1
-    maxShutdownDelaySeconds: 30
+    #maxShutdownDelaySeconds: 30
     healthCheckPath: /health
     autoDeploy: true
     envVars:
@@ -40,7 +40,7 @@ services:
     region: oregon
     plan: free
     numInstances: 1
-    maxShutdownDelaySeconds: 30
+    #maxShutdownDelaySeconds: 30
     healthCheckPath: /health
     autoDeploy: false
     envVars:
